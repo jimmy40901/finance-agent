@@ -251,18 +251,28 @@ def update_budget(
     if monthly_limit < 0:
         return "預算金額不能小於 0 元。"
 
+    month_prefix = datetime.now(TAIPEI).strftime("%Y-%m")
+    new_limit = int(monthly_limit)
     conn = sqlite3.connect(DB_PATH)
     try:
         ensure_user_budgets(conn, user_id)
         conn.execute(
             "UPDATE budgets SET monthly_limit = ? WHERE user_id = ? AND category = ?",
-            (int(monthly_limit), user_id, cat),
+            (new_limit, user_id, cat),
         )
+        spent = conn.execute(
+            """SELECT COALESCE(SUM(amount), 0) FROM expenses
+               WHERE user_id = ? AND category = ? AND spend_date LIKE ?""",
+            (user_id, cat, f"{month_prefix}%"),
+        ).fetchone()[0]
         conn.commit()
     finally:
         conn.close()
 
-    return f"已將「{cat}」的每月預算上限更新為 {int(monthly_limit)} 元。"
+    return (
+        f"已將「{cat}」的每月預算上限更新為 {new_limit} 元。"
+        f"本月目前已花費 {spent} 元，剩餘預算 {new_limit - spent} 元。"
+    )
 
 
 @tool
