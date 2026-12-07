@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+httpx
+python-dotenv
+pydantic
+langgraph
+langgraph-checkpoint-sqlite
+langchain-core
+langchain-google-genai
