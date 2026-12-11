@@ -61,7 +61,7 @@ def reply_text(reply_token: str, text: str) -> None:
     if not token:
         print("缺少 LINE_CHANNEL_ACCESS_TOKEN")
         return
-    clean_text = _to_text(text)[:1000]
+    clean_text = _to_text(text).replace("**", "")[:1000]
     try:
         r = httpx.post(
             "https://api.line.me/v2/bot/message/reply",
