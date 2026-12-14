@@ -1,9 +1,11 @@
 fastapi
-uvicorn
+uvicorn[standard]
 httpx
 python-dotenv
 pydantic
-langgraph
-langgraph-checkpoint-sqlite
+aiosqlite
 langchain-core
 langchain-google-genai
+langgraph
+langgraph-checkpoint-sqlite
+langchain-mcp-adapters

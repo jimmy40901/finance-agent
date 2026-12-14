@@ -8,12 +8,12 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from init_db import DB_PATH, DEFAULT_BUDGETS, ensure_user_budgets, init_db
+from init_db import DB_PATH, ensure_user_budgets, init_db
 
 load_dotenv()
 init_db()
@@ -24,29 +24,24 @@ llm = ChatGoogleGenerativeAI(
 )
 
 # ====================================================
-# 區塊 1：共用的資料庫操作與回溯日曆業務邏輯
+# 區塊 1：共用的資料庫寫入、預算檢查與回溯日曆邏輯
 # ====================================================
 
 TAIPEI = timezone(timedelta(hours=8))
 WEEKDAYS = ["禮拜一", "禮拜二", "禮拜三", "禮拜四", "禮拜五", "禮拜六", "禮拜天"]
-VALID_CATEGORIES = list(DEFAULT_BUDGETS.keys())
-HIGH_SPEND_THRESHOLD = 1500  # 單筆超過此金額觸發衝動消費煞車確認
-CANCEL_WORDS = ("取消", "不要", "算了", "不用", "放棄", "否")
-
-
-def _is_cancel(text: str) -> bool:
-    clean = (text or "").strip()
-    return any(word in clean for word in CANCEL_WORDS)
+VALID_CATEGORIES = ["餐飲", "交通", "購物", "娛樂", "生活", "其他"]
+HIGH_SPEND_THRESHOLD = 1500
+INVOS_MCP_URL = "https://mdata-mcp.invos.com.tw/invoice/mcp"
 
 
 def _get_user_id(config: RunnableConfig | None) -> str:
-    if config and "configurable" in config:
-        return config["configurable"].get("thread_id") or "default_user"
+    if config and isinstance(config, dict):
+        return str(config.get("configurable", {}).get("thread_id") or "default_user")
     return "default_user"
 
 
 def build_calendar_hint(past_days: int = 14) -> str:
-    """專為記帳設計的回溯日曆錨點：只提供今天、過去兩週與本月/上月邊界"""
+    """專為記帳設計的回溯日曆錨點：提供今天、過去兩週與本月/上月邊界"""
     today = datetime.now(TAIPEI).date()
     first_of_this_month = today.replace(day=1)
     last_of_prev_month = first_of_this_month - timedelta(days=1)
@@ -66,13 +61,12 @@ def build_calendar_hint(past_days: int = 14) -> str:
 
 
 def normalize_iso_date(date_str: str) -> str:
-    """驗證日期合法性，並確保記帳日期不會超過今天"""
     raw = (date_str or "").strip()
     if not raw:
         return ""
     try:
         today = datetime.now(TAIPEI).date()
-        target = datetime.strptime(raw, "%Y-%m-%d").date()
+        target = datetime.strptime(raw[:10], "%Y-%m-%d").date()
         return target.isoformat() if target <= today else ""
     except ValueError:
         return ""
@@ -81,7 +75,6 @@ def normalize_iso_date(date_str: str) -> str:
 def get_category_budget_status(
     user_id: str, category: str, date_str: str
 ) -> tuple[int, int]:
-    """回傳指定用戶該分類的 (本月已花費金額, 本月預算上限)"""
     month_prefix = date_str[:7]
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -120,7 +113,7 @@ def insert_expense(
 
 
 # ====================================================
-# 區塊 2：原生 @tool 工具定義 + 查帳與預算管理 ReAct 子圖
+# 區塊 2：原生 @tool + 遠端發票 MCP 混合 ReAct 子圖
 # ====================================================
 
 @tool
@@ -151,27 +144,28 @@ def query_spending(
     where_sql = " AND ".join(conditions)
     conn = sqlite3.connect(DB_PATH)
     try:
-        total_amount, count = conn.execute(
+        total_row = conn.execute(
             f"SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM expenses WHERE {where_sql}",
             tuple(params),
         ).fetchone()
+        total_amount, count = total_row[0], total_row[1]
 
         if count == 0:
             cat_label = f"「{category}」" if category else "所有分類"
             return f"{start_date} 至 {end_date} 期間，{cat_label}沒有任何消費紀錄。"
 
         rows = conn.execute(
-            f"""SELECT id, spend_date, category, item, amount
+            f"""SELECT id, spend_date, category, item, amount, invoice_no
                 FROM expenses WHERE {where_sql}
-                ORDER BY spend_date DESC, id DESC LIMIT 10""",
+                ORDER BY spend_date DESC, id DESC LIMIT 15""",
             tuple(params),
         ).fetchall()
     finally:
         conn.close()
 
     details = "\n".join(
-        f"- #{eid} | {d} [{cat}] {item}：{amt} 元"
-        for eid, d, cat, item, amt in rows
+        f"- #{eid} | {d} [{cat}] {item}：{amt} 元" + (f" (發票 {inv})" if inv else "")
+        for eid, d, cat, item, amt, inv in rows
     )
     cat_label = f"「{category}」" if category else "全部分類"
     return (
@@ -182,12 +176,11 @@ def query_spending(
 
 @tool
 def check_budget(category: str = "", config: RunnableConfig = None) -> str:
-    """查詢本月各分類（或指定單一分類）的預算上限、已花費金額與剩餘額度。
+    """查詢本月各分類（或指定單一分類）的已花費金額與剩餘預算額度。
     參數 category 可填：餐飲、交通、購物、娛樂、生活、其他（留空代表查詢所有分類總覽）。
     """
     user_id = _get_user_id(config)
     month_prefix = datetime.now(TAIPEI).strftime("%Y-%m")
-
     conn = sqlite3.connect(DB_PATH)
     try:
         ensure_user_budgets(conn, user_id)
@@ -199,14 +192,14 @@ def check_budget(category: str = "", config: RunnableConfig = None) -> str:
                 (user_id, cat),
             ).fetchone()
             if not b_row:
-                return f"找不到「{cat}」的預算設定（可用分類：{'、'.join(VALID_CATEGORIES)}）。"
+                return f"找不到「{cat}」的預算設定。"
             spent = conn.execute(
                 """SELECT COALESCE(SUM(amount), 0) FROM expenses
                    WHERE user_id = ? AND category = ? AND spend_date LIKE ?""",
                 (user_id, cat, f"{month_prefix}%"),
             ).fetchone()[0]
             limit_amt = b_row[0]
-            return f"本月「{cat}」預算 {limit_amt} 元，已花費 {spent} 元，剩餘 {limit_amt - spent} 元。"
+            return f"- {cat}：已花 {spent} ，剩餘 {limit_amt - spent} 元"
 
         budgets = conn.execute(
             "SELECT category, monthly_limit FROM budgets WHERE user_id = ?",
@@ -223,16 +216,14 @@ def check_budget(category: str = "", config: RunnableConfig = None) -> str:
             ).fetchone()[0]
             total_limit += limit_amt
             total_spent += spent
-            lines.append(
-                f"- {cat}：已花 {spent} / 預算 {limit_amt} 元（剩 {limit_amt - spent} 元）"
-            )
+            lines.append(f"- {cat}：已花 {spent} ，剩餘 {limit_amt - spent} 元")
     finally:
         conn.close()
 
     return (
         f"【{month_prefix} 月度預算總覽】\n"
         + "\n".join(lines)
-        + f"\n總計：已花 {total_spent} / 總預算 {total_limit} 元（剩餘 {total_limit - total_spent} 元）"
+        + f"\n總計：已花 {total_spent} ，剩餘 {total_limit - total_spent} 元"
     )
 
 
@@ -278,7 +269,7 @@ def update_budget(
 @tool
 def delete_expense(expense_id: int = 0, config: RunnableConfig = None) -> str:
     """刪除一筆錯誤或重複的消費紀錄。
-    參數 expense_id：要刪除的帳目編號（例如 12）；若使用者說「刪掉剛剛那筆」且未指定編號，請填 0（自動刪除最新一筆）。
+    參數 expense_id：要刪除的帳目編號；若使用者說「刪掉剛剛那筆」且未指定編號，請填 0（自動刪除最新一筆）。
     """
     user_id = _get_user_id(config)
     conn = sqlite3.connect(DB_PATH)
@@ -286,8 +277,8 @@ def delete_expense(expense_id: int = 0, config: RunnableConfig = None) -> str:
         if expense_id > 0:
             row = conn.execute(
                 """SELECT id, spend_date, category, item, amount FROM expenses
-                   WHERE user_id = ? AND id = ?""",
-                (user_id, expense_id),
+                   WHERE id = ? AND user_id = ?""",
+                (expense_id, user_id),
             ).fetchone()
             if not row:
                 return f"找不到編號 #{expense_id} 的帳目紀錄。"
@@ -302,7 +293,7 @@ def delete_expense(expense_id: int = 0, config: RunnableConfig = None) -> str:
 
         eid, spend_date, category, item, amount = row
         conn.execute(
-            "DELETE FROM expenses WHERE user_id = ? AND id = ?", (user_id, eid)
+            "DELETE FROM expenses WHERE id = ? AND user_id = ?", (eid, user_id)
         )
         conn.commit()
         return f"已刪除帳目 #{eid}：{spend_date} [{category}] {item} {amount} 元。"
@@ -310,59 +301,154 @@ def delete_expense(expense_id: int = 0, config: RunnableConfig = None) -> str:
         conn.close()
 
 
-query_tools = [query_spending, check_budget, update_budget, delete_expense]
-llm_with_tools = llm.bind_tools(query_tools)
+class InvoiceRecordItem(BaseModel):
+    invoice_no: str = Field(description="電子發票號碼，例如 AB12345678")
+    item: str = Field(description="店家名稱與購買品項摘要")
+    amount: int = Field(description="發票總金額（正整數，單位元）")
+    category: Literal["餐飲", "交通", "購物", "娛樂", "生活", "其他"] = Field(
+        description="根據店家或品項判斷的消費分類"
+    )
+    spend_date: str = Field(description="發票開立日期，格式為 YYYY-MM-DD")
+
+
+@tool
+def batch_record_invoices(
+    invoices: list[InvoiceRecordItem], config: RunnableConfig = None
+) -> str:
+    """將從發票存摺 MCP 查詢到的電子發票批次匯入記帳資料庫（會自動依發票號碼排除已匯入過的重複發票）。
+    參數 invoices：發票清單，每筆必須包含 invoice_no、item、amount、category、spend_date。
+    """
+    user_id = _get_user_id(config)
+    if not invoices:
+        return "沒有可匯入的發票資料。"
+
+    inserted_lines = []
+    skipped_count = 0
+    total_added_amount = 0
+
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        ensure_user_budgets(conn, user_id)
+        for raw in invoices:
+            inv = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+            inv_no = str(inv.get("invoice_no") or "").strip().upper()
+            item = str(inv.get("item") or "載具消費").strip()
+            amount = max(0, int(inv.get("amount") or 0))
+            cat = str(inv.get("category") or "其他").strip()
+            if cat not in VALID_CATEGORIES:
+                cat = "其他"
+            spend_date = normalize_iso_date(str(inv.get("spend_date") or ""))
+            if not inv_no or amount <= 0 or not spend_date:
+                continue
+
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO expenses
+                   (user_id, item, amount, category, spend_date, invoice_no)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (user_id, item, amount, cat, spend_date, inv_no),
+            )
+            if cur.rowcount == 1:
+                total_added_amount += amount
+                inserted_lines.append(
+                    f"- {spend_date} [{cat}] {item} {amount} 元（{inv_no}）"
+                )
+            else:
+                skipped_count += 1
+        conn.commit()
+    finally:
+        conn.close()
+
+    if not inserted_lines:
+        return f"本次查詢到的發票均已匯入過（略過 {skipped_count} 筆重複發票），沒有新增紀錄。"
+
+    return (
+        f"已完成載具發票同步：成功新增 {len(inserted_lines)} 筆（共 {total_added_amount} 元）"
+        + (f"，略過 {skipped_count} 筆已存在發票" if skipped_count else "")
+        + "。\n新增明細：\n"
+        + "\n".join(inserted_lines)
+    )
+
+
+LOCAL_QUERY_TOOLS = [
+    query_spending,
+    check_budget,
+    update_budget,
+    delete_expense,
+    batch_record_invoices,
+]
+
+
+async def _load_invos_mcp_tools() -> list:
+    """連線發票存摺遠端 MCP Server（Streamable HTTP）取得唯讀發票工具"""
+    invos_key = os.getenv("INVOS_API_KEY", "").strip()
+    if not invos_key:
+        return []
+    try:
+        client = MultiServerMCPClient(
+            {
+                "invos": {
+                    "transport": "http",
+                    "url": INVOS_MCP_URL,
+                    "headers": {"Authorization": f"Bearer {invos_key}"},
+                }
+            }
+        )
+        tools = await client.get_tools()
+        print(f"已載入發票存摺 MCP 工具（{len(tools)} 個）：{[t.name for t in tools]}")
+        return tools
+    except Exception as e:
+        print("發票存摺 MCP 連線失敗（僅使用本地帳務工具）：", type(e).__name__, e)
+        return []
 
 
 class QueryState(MessagesState):
     user_id: str
 
 
-def query_agent_node(state: QueryState) -> dict:
-    sys_prompt = (
-        "你是使用者的個人隨身記帳助理，語氣簡潔務實。\n"
-        f"{build_calendar_hint()}\n"
-        "請善用工具查詢消費明細、檢查或修改月度預算，或在記錯帳時協助刪除。\n"
-        "- 若使用者問「這週」、「上個月」或「昨天」的花費，請根據上方日期邊界與對照表換算為 YYYY-MM-DD 傳入 query_spending。\n"
-        "- 若使用者說「剛剛那筆打錯了，幫我刪掉」，請呼叫 delete_expense(expense_id=0) 刪除最新一筆；若指定特定品項，可先查明細取得編號後再刪除。\n"
-        "- 回答時只根據工具查詢到的真實數字，不要自行編造。"
-    )
-    sys_msg = SystemMessage(content=sys_prompt)
+def _build_query_app(extra_mcp_tools: list):
+    all_tools = LOCAL_QUERY_TOOLS + extra_mcp_tools
+    llm_with_tools = llm.bind_tools(all_tools)
 
-    # 截取最近 10 則訊息，並確保開頭一定是 HumanMessage，避免切斷 tool_call 配對
-    recent_messages = state["messages"][-10:]
-    while recent_messages and not isinstance(recent_messages[0], HumanMessage):
-        recent_messages = recent_messages[1:]
-    if not recent_messages:
-        for i in range(len(state["messages"]) - 1, -1, -1):
-            if isinstance(state["messages"][i], HumanMessage):
-                recent_messages = state["messages"][i:]
-                break
+    async def query_agent_node(state: QueryState) -> dict:
+        sys_prompt = (
+            "你是使用者的個人隨身記帳與載具發票助理，語氣簡潔務實。\n"
+            f"{build_calendar_hint()}\n"
+            "請善用工具查詢消費明細、月度預算、刪除錯帳，或透過發票存摺 MCP 查詢載具發票與中獎狀況：\n"
+            "- 若使用者問「這週」、「上個月」或「昨天」的花費，請根據上方日期邊界換算為 YYYY-MM-DD 傳入 query_spending。\n"
+            "- 若使用者要查詢載具發票、對獎，或「同步／匯入載具發票記帳」，請先呼叫發票 MCP 工具確認目前期別並列出該期發票（若有多頁請務必翻完所有分頁），再依使用者需求回答中獎結果，或整理分類後呼叫 batch_record_invoices 批次寫入。\n"
+            "- 若使用者說「剛剛那筆打錯了，幫我刪掉」，請呼叫 delete_expense(expense_id=0)。\n"
+            "- 查詢預算時，請嚴格依照「- 分類：已花 X ，剩餘 Y 元」的精簡格式列出，不要額外顯示「/ 預算 XXX 元」。\n"
+            "- 回覆請一律使用純文字，不要使用 ** 等任何 Markdown 粗體符號；只根據工具查詢到的真實數字作答，不要自行編造。"
+        )
+        sys_msg = SystemMessage(content=sys_prompt)
 
-    response = llm_with_tools.invoke([sys_msg] + recent_messages)
-    return {"messages": [response]}
+        recent_messages = state["messages"][-12:]
+        while recent_messages and not isinstance(recent_messages[0], HumanMessage):
+            recent_messages = recent_messages[1:]
+        if not recent_messages:
+            for i in range(len(state["messages"]) - 1, -1, -1):
+                if isinstance(state["messages"][i], HumanMessage):
+                    recent_messages = state["messages"][i:]
+                    break
 
+        response = await llm_with_tools.ainvoke([sys_msg] + recent_messages)
+        return {"messages": [response]}
 
-query_builder = StateGraph(QueryState)
-query_builder.add_node("agent", query_agent_node)
-query_builder.add_node("tools", ToolNode(query_tools))
-query_builder.add_edge(START, "agent")
-query_builder.add_conditional_edges("agent", tools_condition)
-query_builder.add_edge("tools", "agent")
-query_app = query_builder.compile()
+    query_builder = StateGraph(QueryState)
+    query_builder.add_node("agent", query_agent_node)
+    query_builder.add_node("tools", ToolNode(all_tools))
+    query_builder.add_edge(START, "agent")
+    query_builder.add_conditional_edges("agent", tools_condition)
+    query_builder.add_edge("tools", "agent")
+    return query_builder.compile()
 
 
 # ====================================================
-# 區塊 3：隨手記帳與超支煞車子圖（Structured Output + interrupt()）
+# 區塊 3：隨手記帳子圖（單節點結構化提取 ＋ 直接寫入）
 # ====================================================
 
 class ExpenseState(MessagesState):
     user_id: str
-    item: str
-    amount: int
-    category: str
-    spend_date: str
-    cancelled: bool
 
 
 class ExpenseExtraction(BaseModel):
@@ -387,179 +473,64 @@ class ExpenseExtraction(BaseModel):
 structured_expense_llm = llm.with_structured_output(ExpenseExtraction)
 
 
-def extract_expense_llm(text: str) -> dict:
-    prompt = f"{build_calendar_hint()}\n\n請從使用者的話中提取記帳資訊：{text}"
+def record_expense_node(state: ExpenseState, config: RunnableConfig = None) -> dict:
+    """提取消費資訊後直接寫入資料庫，並附上預算餘額與大額/超支提醒"""
+    user_id = state.get("user_id") or _get_user_id(config)
+    user_text = state["messages"][-1].content
+
+    prompt = f"{build_calendar_hint()}\n\n請從使用者的話中提取記帳資訊：{user_text}"
     info = structured_expense_llm.invoke(prompt)
-    return {
-        "item": (info.item or "").strip(),
-        "amount": max(0, int(info.amount or 0)),
-        "category": info.category,
-        "date": normalize_iso_date(info.date),
-    }
 
+    item = (info.item or "").strip()
+    amount = max(0, int(info.amount or 0))
+    category = info.category or "其他"
+    spend_date = normalize_iso_date(info.date) or datetime.now(TAIPEI).date().isoformat()
 
-def collect_expense_info(state: ExpenseState) -> dict:
-    """節點 1：提取品項、金額、分類與日期；缺品項或金額時以 interrupt() 原地追問（支援隨時取消）"""
-    info = extract_expense_llm(state["messages"][-1].content)
-    today_iso = datetime.now(TAIPEI).date().isoformat()
+    if not item or amount <= 0:
+        return {
+            "messages": [
+                AIMessage(content="請輸入完整的消費品項與金額喔！例如：午餐牛肉麵 180")
+            ]
+        }
 
-    item = info["item"] or state.get("item", "")
-    amount = info["amount"] or state.get("amount", 0)
-    category = info["category"] or state.get("category", "") or "其他"
-    spend_date = info["date"] or state.get("spend_date", "") or today_iso
-
-    while not item:
-        prompt_msg = (
-            f"這筆 {amount} 元是買了什麼品項呢？（若不想記帳可回覆「取消」）"
-            if amount > 0
-            else "請問這筆消費買了什麼、金額多少呢？（若不想記帳可回覆「取消」）"
-        )
-        reply = str(interrupt(prompt_msg))
-        if _is_cancel(reply):
-            return {
-                "messages": [AIMessage(content="已取消這筆記帳。")],
-                "item": "",
-                "amount": 0,
-                "category": "",
-                "spend_date": "",
-                "cancelled": True,
-            }
-        retry = extract_expense_llm(reply)
-        item = retry["item"]
-        if retry["amount"] > 0:
-            amount = retry["amount"]
-        if retry["category"]:
-            category = retry["category"]
-        if retry["date"]:
-            spend_date = retry["date"]
-
-    while amount <= 0:
-        reply = str(
-            interrupt(f"好的，「{item}」花了多少錢呢？（請輸入金額，或回覆「取消」）")
-        )
-        if _is_cancel(reply):
-            return {
-                "messages": [AIMessage(content="已取消這筆記帳。")],
-                "item": "",
-                "amount": 0,
-                "category": "",
-                "spend_date": "",
-                "cancelled": True,
-            }
-        retry = extract_expense_llm(reply)
-        amount = retry["amount"]
-        if retry["category"] and category == "其他":
-            category = retry["category"]
-
-    return {
-        "item": item,
-        "amount": amount,
-        "category": category,
-        "spend_date": spend_date,
-        "cancelled": False,
-    }
-
-
-def after_collect(state: ExpenseState) -> Literal["check_and_record", "__end__"]:
-    return END if state.get("cancelled") else "check_and_record"
-
-
-def check_and_record_expense(state: ExpenseState) -> dict:
-    """節點 2：檢查單筆大額或月預算超標（觸發煞車確認），通過後寫入資料庫"""
-    user_id = (state.get("user_id") or "default_user").strip()
-    item = state["item"]
-    amount = state["amount"]
-    category = state["category"]
-    spend_date = state["spend_date"]
-
-    spent_so_far, monthly_limit = get_category_budget_status(
-        user_id, category, spend_date
-    )
+    spent_so_far, monthly_limit = get_category_budget_status(user_id, category, spend_date)
     new_total = spent_so_far + amount
-
-    warnings = []
-    if amount >= HIGH_SPEND_THRESHOLD:
-        warnings.append(
-            f"單筆金額達 {amount} 元（超過 {HIGH_SPEND_THRESHOLD} 元）"
-        )
-    if monthly_limit > 0 and new_total > monthly_limit:
-        warnings.append(
-            f"記下後本月「{category}」累積將達 {new_total} 元，超出預算上限 {monthly_limit} 元"
-        )
-
-    # 若觸發大額或超支警示 -> 原地暫停要求二次確認
-    if warnings:
-        alert_text = "、".join(warnings)
-        decision = str(
-            interrupt(
-                f"消費提醒：{alert_text}。\n"
-                f"確定要記下「{spend_date} [{category}] {item} {amount} 元」嗎？（回覆「確認」記帳，或回覆「取消」）"
-            )
-        ).strip()
-
-        if _is_cancel(decision):
-            return {
-                "messages": [
-                    AIMessage(
-                        content=f"已取消這筆「{item} {amount} 元」的記帳，幫你守住荷包囉！"
-                    )
-                ],
-                "item": "",
-                "amount": 0,
-                "category": "",
-                "spend_date": "",
-                "cancelled": False,
-            }
-
     expense_id = insert_expense(user_id, item, amount, category, spend_date)
-    remain_info = ""
+
+    lines = [f"已記帳（#{expense_id}）：{spend_date}｜[{category}] {item} {amount} 元"]
     if monthly_limit > 0:
         remain = monthly_limit - new_total
-        remain_info = (
-            f"\n本月「{category}」剩餘預算：{remain} 元"
-            if remain >= 0
-            else f"\n本月「{category}」已超支 {abs(remain)} 元"
-        )
+        if remain >= 0:
+            lines.append(f"本月「{category}」剩餘預算：{remain} 元")
+        else:
+            lines.append(f"提醒：本月「{category}」已超支 {abs(remain)} 元")
+    if amount >= HIGH_SPEND_THRESHOLD:
+        lines.append(f"提醒：單筆金額達 {amount} 元（超過 {HIGH_SPEND_THRESHOLD} 元警戒線）")
 
-    msg = f"已記帳（#{expense_id}）：{spend_date}｜[{category}] {item} {amount} 元{remain_info}"
-    return {
-        "messages": [AIMessage(content=msg)],
-        "item": "",
-        "amount": 0,
-        "category": "",
-        "spend_date": "",
-        "cancelled": False,
-    }
+    return {"messages": [AIMessage(content="\n".join(lines))]}
 
 
 expense_builder = StateGraph(ExpenseState)
-expense_builder.add_node("collect_info", collect_expense_info)
-expense_builder.add_node("check_and_record", check_and_record_expense)
-expense_builder.add_edge(START, "collect_info")
-expense_builder.add_conditional_edges("collect_info", after_collect)
-expense_builder.add_edge("check_and_record", END)
+expense_builder.add_node("record_expense", record_expense_node)
+expense_builder.add_edge(START, "record_expense")
+expense_builder.add_edge("record_expense", END)
 expense_app = expense_builder.compile()
 
 
 # ====================================================
-# 區塊 4：最外層 Hive 主圖（Structured Output Router + 子圖掛載）
+# 區塊 4：最外層 Hive 主圖工廠
 # ====================================================
 
 class HiveState(MessagesState):
     user_id: str
     intent: str
-    item: str
-    amount: int
-    category: str
-    spend_date: str
-    cancelled: bool
 
 
 class RouteDecision(BaseModel):
     intent: Literal["record_expense", "query_or_manage"] = Field(
         description=(
-            "使用者正在紀錄一筆消費或花費（例如：午餐牛肉麵180、昨天買書450、記一筆計程車200）選 record_expense；"
-            "查詢花費統計、檢查或修改月預算、刪除記錯的帳目、或一般打招呼選 query_or_manage"
+            "使用者正在手動紀錄單筆新消費（例如：午餐牛肉麵180、昨天買書450、記一筆計程車200）選 record_expense；"
+            "查詢花費統計、檢查或修改預算、刪除錯帳、查詢發票中獎、同步匯入載具發票、或一般打招呼選 query_or_manage"
         )
     )
 
@@ -582,14 +553,19 @@ def route_decision(state: HiveState) -> Literal["expense_agent", "query_agent"]:
     return "expense_agent" if state["intent"] == "record_expense" else "query_agent"
 
 
-hive_builder = StateGraph(HiveState)
-hive_builder.add_node("router", router_node)
-hive_builder.add_node("query_agent", query_app)
-hive_builder.add_node("expense_agent", expense_app)
+async def create_hive_graph(checkpointer=None):
+    """非同步編譯主圖，自動載入發票存摺遠端 MCP 工具並掛載進 query_agent"""
+    mcp_tools = await _load_invos_mcp_tools()
+    query_app = _build_query_app(mcp_tools)
 
-hive_builder.add_edge(START, "router")
-hive_builder.add_conditional_edges("router", route_decision)
-hive_builder.add_edge("query_agent", END)
-hive_builder.add_edge("expense_agent", END)
+    hive_builder = StateGraph(HiveState)
+    hive_builder.add_node("router", router_node)
+    hive_builder.add_node("query_agent", query_app)
+    hive_builder.add_node("expense_agent", expense_app)
 
-graph = hive_builder.compile()
+    hive_builder.add_edge(START, "router")
+    hive_builder.add_conditional_edges("router", route_decision)
+    hive_builder.add_edge("query_agent", END)
+    hive_builder.add_edge("expense_agent", END)
+
+    return hive_builder.compile(checkpointer=checkpointer)

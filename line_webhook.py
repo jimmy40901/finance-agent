@@ -4,27 +4,23 @@ import hashlib
 import hmac
 import json
 import os
-import sqlite3
 
+import aiosqlite
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from graph import hive_builder
-from init_db import DB_PATH, init_db
+from graph import create_hive_graph
+from init_db import DB_PATH
 
 load_dotenv()
-init_db()
 app = FastAPI()
 
-# 掛載 SQLite 持久化記憶，以 LINE user_id 作為 thread_id 保存對話與 interrupt 狀態
-checkpoint_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-memory = SqliteSaver(checkpoint_conn)
-line_graph = hive_builder.compile(checkpointer=memory)
+_line_graph = None
+_graph_lock = asyncio.Lock()
 
 DUMMY_REPLY_TOKENS = {
     "00000000000000000000000000000000",
@@ -32,8 +28,20 @@ DUMMY_REPLY_TOKENS = {
 }
 
 
+async def get_line_graph():
+    """延遲初始化並快取掛載了 AsyncSqliteSaver 與遠端發票 MCP 的主圖"""
+    global _line_graph
+    if _line_graph is not None:
+        return _line_graph
+    async with _graph_lock:
+        if _line_graph is None:
+            conn = await aiosqlite.connect(DB_PATH)
+            memory = AsyncSqliteSaver(conn)
+            _line_graph = await create_hive_graph(checkpointer=memory)
+    return _line_graph
+
+
 def _to_text(content) -> str:
-    """將 Gemini 回傳的 list 區塊或字串安全轉為非空純字串，避免 LINE API 400 錯誤"""
     if isinstance(content, list):
         parts = []
         for part in content:
@@ -56,56 +64,41 @@ def verify_signature(body: bytes, signature: str, channel_secret: str) -> bool:
     return hmac.compare_digest(expected, signature.encode("utf-8"))
 
 
-def reply_text(reply_token: str, text: str) -> None:
+async def reply_text(reply_token: str, text: str) -> None:
     token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
     if not token:
         print("缺少 LINE_CHANNEL_ACCESS_TOKEN")
         return
     clean_text = _to_text(text).replace("**", "")[:1000]
     try:
-        r = httpx.post(
-            "https://api.line.me/v2/bot/message/reply",
-            headers={"Authorization": f"Bearer {token}"},
-            json={
-                "replyToken": reply_token,
-                "messages": [{"type": "text", "text": clean_text}],
-            },
-            timeout=10,
-        )
-        if r.status_code != 200:
-            print("LINE 回覆失敗，狀態碼：", r.status_code, r.text)
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(
+                "https://api.line.me/v2/bot/message/reply",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "replyToken": reply_token,
+                    "messages": [{"type": "text", "text": clean_text}],
+                },
+            )
+            if r.status_code != 200:
+                print("LINE 回覆失敗，狀態碼：", r.status_code, r.text)
     except Exception as e:
         print("LINE 回覆失敗：", type(e).__name__, e)
 
 
-def answer(user_id: str, text: str) -> str:
+async def answer(user_id: str, text: str) -> str:
     try:
         text = text[:500].strip()
-        uid = user_id or "default_line_user"
-        config = {"configurable": {"thread_id": uid}}
+        config = {"configurable": {"thread_id": user_id}}
+        graph = await get_line_graph()
 
-        # 檢查該 LINE 用戶是否正處於 interrupt() 追問狀態
-        state_snapshot = line_graph.get_state(config)
-        is_interrupted = bool(
-            state_snapshot.tasks and state_snapshot.tasks[0].interrupts
+        result = await graph.ainvoke(
+            {
+                "messages": [HumanMessage(content=text)],
+                "user_id": user_id,
+            },
+            config=config,
         )
-
-        if is_interrupted:
-            result = line_graph.invoke(Command(resume=text), config=config)
-        else:
-            result = line_graph.invoke(
-                {
-                    "messages": [HumanMessage(content=text)],
-                    "user_id": uid,
-                },
-                config=config,
-            )
-
-        # 若執行後再次觸發 interrupt() 追問
-        new_snapshot = line_graph.get_state(config)
-        if new_snapshot.tasks and new_snapshot.tasks[0].interrupts:
-            return _to_text(new_snapshot.tasks[0].interrupts[0].value)
-
         return _to_text(result["messages"][-1].content)
 
     except Exception as e:
@@ -132,6 +125,6 @@ async def callback(request: Request):
             and reply_token not in DUMMY_REPLY_TOKENS
         ):
             user_id = event.get("source", {}).get("userId", "")
-            reply = await asyncio.to_thread(answer, user_id, message.get("text", ""))
-            reply_text(reply_token, reply)
+            reply = await answer(user_id, message.get("text", ""))
+            await reply_text(reply_token, reply)
     return {"events": len(events)}
