@@ -1,6 +1,6 @@
 # 隨手記帳 AI Agent
 
-一個基於 **LangGraph** 與 **Gemini API** 開發的個人隨身記帳助理，透過 **LINE Bot** 以自然語言完成日常記帳、消費統計、分類預算管理與電子發票同步對獎。
+一個基於 **LangGraph** 與 **Gemini API** 開發的個人隨身記帳助理，透過 **LINE Bot** 完成日常記帳、消費統計、分類預算管理與電子發票同步對獎。
 
 本專案採用「外層 Router 分流 ＋ 雙專責子圖（記帳子圖 / 查詢子圖）」的階層式架構，結合 **Structured Output**、**ReAct 工具迴圈**與遠端**發票存摺 MCP**，並以 SQLite（搭配 `AsyncSqliteSaver`）完成多用戶帳務隔離、發票防重複寫入與對話記憶持久化，全非同步部署於 Railway 雲端。
 
@@ -15,10 +15,10 @@ flowchart TD
     Webhook -->|"await graph.ainvoke()"| Router
 
     subgraph HiveGraph ["LangGraph Hive 主圖 (graph.py)"]
-        Router{"router_node<br/>檢視近 4 則對話<br/>Structured Output 分流"}
+        Router{"router_node<br/>檢視近 4 則對話<br/>結構化輸出意圖"}
 
-        Router -->|"record_expense<br/>手動記帳"| RecordNode["記帳子圖 (expense_app)<br/>record_expense_node<br/>• Structured Output 提取欄位<br/>• 回溯日曆錨點 + 日期防呆"]
-        Router -->|"query_or_manage<br/>查帳 / 預算 / 發票"| QueryAgent["查詢子圖 (query_app)<br/>query_agent_node (ReAct)<br/>• 近 12 則滑動視窗<br/>• 保留完整 tool_calls 配對"]
+        Router -->|"record_expense<br/>手動記帳"| RecordNode["記帳子圖 (expense_app)<br/>record_expense_node<br/>• Structured Output 提取欄位<br/>• 相對日期對照轉換"]
+        Router -->|"query_or_manage<br/>查帳 / 預算 / 發票"| QueryAgent["查詢子圖 (query_app)<br/>query_agent_node (ReAct)<br/>• 取最近 12 則對話訊息<br/>"]
 
         RecordNode -->|"品項或金額缺漏"| MissingEnd(["提示重新輸入完整資訊"])
         RecordNode -->|"資訊齊全：直接寫入<br/>"| InsertDB["insert_expense<br/>寫入 SQLite"]
@@ -43,44 +43,38 @@ flowchart TD
 
 ### 1. 主圖分流 ＋ 雙專責子圖架構（`graph.py`）
 
-- **外層 Router 意圖判斷**：檢視近 4 則對話紀錄，利用 Gemini `with_structured_output` 強制輸出結構化意圖（`record_expense` 或 `query_or_manage`），將「單筆資料寫入」與「複合查詢／管理」職責分離。
-- **記帳子圖（單節點固定流程）**：從使用者訊息結構化提取消費細項、金額、類別與日期，並驗證欄位完整性；資訊齊全即直接寫入資料庫，並即時附上本月剩餘預算與單筆大額／超支提醒，缺漏時則不寫入並提示重傳完整訊息。
-- **查詢子圖（ReAct ＋ 本地／遠端混合工具）**：初始化建圖時以非同步方式透過 `MultiServerMCPClient` 載入外部「發票存摺」遠端 MCP 工具，與本地 5 支 `@tool`（`query_spending`、`check_budget`、`update_budget`、`delete_expense`、`batch_record_invoices`）整合進同一個 `ToolNode`。模型可依需求自主連續呼叫工具，支援查詢近一年（6 個期別）載具發票與中獎狀況、批次同步發票自動歸類入帳、區間統計、預算管理與刪帳；所有數字皆由 SQLite 聚合查詢產生，避免模型自行編造。
+- **外層 Router 意圖判斷**：檢視近 4 則對話紀錄，利用 Gemini `with_structured_output` 強制輸出結構化意圖（`record_expense` 或 `query_or_manage`），將「單筆資料寫入」與「查詢／管理」分流處理。
+- **記帳子圖（單一節點）**：從使用者訊息結構化提取消費細項、金額、類別與日期，並驗證欄位完整性；資訊齊全即直接寫入資料庫，並即時附上本月剩餘預算。若單筆金額較大或超過預算，會在記帳結束時同步輸出提醒;缺漏時則不寫入並提示重傳完整訊息。
+- **查詢子圖（ReAct ＋ 本地／遠端工具）**：初始化建圖時以非同步方式透過 `MultiServerMCPClient` 載入外部「發票存摺」遠端 MCP 工具，與本地 5 支 `@tool`（`query_spending`、`check_budget`、`update_budget`、`delete_expense`、`batch_record_invoices`）整合進同一個 `ToolNode`。模型可依需求自主連續呼叫工具，支援查詢近一年（6 個期別）載具發票與中獎狀況、發票批次同步記帳、可自訂區間統計花費開銷、編輯預算與刪帳；所有數字皆由 SQLite 查詢產生，避免模型自行編造。
 
-### 2. 日期防呆與結構化資訊提取
+### 2. 標準化日期格式與結構化資訊提取
 
-- **回溯日曆錨點（`build_calendar_hint`）**：動態生成「今天、過去 14 天星期對照、本月與上月邊界」注入 Prompt，將日期推算轉為查表任務。
-- **二次程式驗證（`normalize_iso_date`）**：強制檢查日期格式並限制不可大於今天（嚴禁將記帳誤寫為未來日期）；同時支援**餐飲、交通、購物、娛樂、生活、其他**六大分類自動歸類。
+- **相對日期對照（`build_calendar_hint`）**：根據當天日期生成「今天、過去 14 天星期對照、本月與上月確切的日期範圍」注入 Prompt，方便Agent對照。
+- **日期格式統一（`normalize_iso_date`）**：確保日期格式統一且未超出合理範圍（例如將開銷紀錄在未來的日期）；同時支援**餐飲、交通、購物、娛樂、生活、其他**六大分類。
 
-### 3. 關鍵工程取捨與防重複設計
+### 3. 一些設計上的小巧思
 
-- **零摩擦記帳取捨（移除 `interrupt()`）**：早期版本曾實作 `interrupt()` 做多輪追問與大額／超支二次確認；但評估日常記帳場景後，一句話秒記的操作流暢度更重要，因此改為單節點直接入帳並附上超支警示文字，大幅精簡狀態管理。
-- **發票號碼部分唯一索引（Partial Unique Index）**：在 `expenses` 表的 `(user_id, invoice_no)` 建立條件唯一索引（僅針對非空 `invoice_no` 生效），搭配 `INSERT OR IGNORE`，確保載具發票重複同步不會重複扣款，同時不影響手動記帳（`invoice_no` 為 `NULL`）。
-- **全非同步管線（Async）**：配合遠端 HTTP MCP 工具的非同步呼叫介面，將 `query_agent_node`、主圖執行（`ainvoke`）與 `AsyncSqliteSaver` 全數打通為非同步，發揮 FastAPI 的網路 I/O 併發優勢。
-- **對話滑動視窗防呆**：查詢子圖僅取近 12 則對話以節省 Token，並加上開頭訊息型別檢查，避免切片剛好切斷 `AIMessage(tool_calls)` 與 `ToolMessage` 配對而導致 API 報錯。
+- **讓記帳更直接**：早期版本曾實作 `interrupt()` ，若有超出預算或較大額的花費，會觸發追問(例如:這筆花費已超過預算XXXX，您確定要記帳嗎?)，讓使用者重新輸入的同時評估這個花費是否值得；但評估日常記帳場景後，覺得這樣的設計將記帳過度複雜化，因此改為單一節點直接入帳並附上相對應的警示文字。
+- **預防發票重複匯入**：每筆帳目在 `expenses` 表都會有 `(user_id, invoice_no)`兩個欄位的資料， `invoice_no` 存取電子發票號碼。系統會同時比對 `user_id` 和 `invoice_no` ，確保同一使用者的同一張發票不會重複匯入。手動輸入帳目的 `invoice_no` 為 `NULL` ，不受此機制限制。
+- **非同步處理（Async）**：配合遠端發票 MCP 採非同步呼叫，將查詢節點、主圖執行（ainvoke）與對話紀錄（AsyncSqliteSaver）一起改為非同步，避免等待外部回覆時卡住其他訊息。
+- **對話長度裁切**：查詢子圖只留近 12 則對話來省 Token，裁切後會確認從使用者訊息開始，避免剛好切斷工具呼叫紀錄而報錯。
 
-### 4. 多用戶資料隔離與 LINE Bot 整合（`init_db.py`、`line_webhook.py`）
+### 4. 資料保存與 LINE Bot 整合（`init_db.py`、`line_webhook.py`）
 
-- **多用戶隔離與安全性**：`expenses`、`budgets` 資料表皆以 `user_id` 隔離，工具函式統一由 `RunnableConfig` 讀取 `thread_id`（不讓 LLM 自行傳遞 `user_id`），避免跨用戶資料外洩；FastAPI `/callback` 實作 `HMAC-SHA256` 簽章驗證，並在送出前轉為純文字且移除 `**` 符號。
-- **雲端持久化**：部署於 Railway 並掛載 Persistent Volume（透過 `DB_PATH` 指向 `/data/finance.db`），確保重新部署時帳務與對話檢查點不會遺失。
+- **多用戶資料存取與安全性**：expenses、budgets 資料表都依 user_id 分開存取；工具會直接從系統設定（RunnableConfig）讀取 thread_id，使用時不會存取到別人的資料和帳目紀錄。
+- **雲端資料保存**：部署在 Railway 並接上獨立的儲存空間（Volume，將 DB_PATH 指向 /data/finance.db），確保每次更新程式重新部署時，帳目和對話紀錄都還完整保存。
 
 ---
 
-## 對話功能展示（實測範例）
+## 功能實測
 
-- **一般記帳與即時提醒**：`午餐吃牛肉麵 180` → 自動歸類為「餐飲」並寫入今日日期，回覆本月剩餘預算。
-- **大額／超支提醒**：`買新球鞋 3200` → 直接入帳，並於同一則訊息附上單筆超過 1,500 元警戒線或分類超支提醒。
-- **缺漏防呆提示**：`剛買了一杯拿鐵` → 不寫入髒資料，提示重新輸入完整消費品項與金額。
-- **相對日期記帳**：`上禮拜五搭高鐵 1490` → 依回溯日曆錨點換算為最近一個已過去的星期五並歸類為「交通」。
+- **大額／超支提醒**：`買外套 2200` → 直接入帳，並於同一則訊息附上單筆超過 1,500 元的提醒。
+- **相對日期記帳**：`上禮拜五吃拉麵240` → 依相對日期換算為最近一個已過去的星期五並歸類為「餐飲」。
+- **訊息缺漏提示**：`剛買了一杯拿鐵` → 判定資料缺漏，提示重新輸入完整消費品項與金額。
 - **發票存摺 MCP 同步與對獎**：`我上一期發票中獎了嗎？`、`幫我把這個月的載具發票同步記帳`（重複同步會自動略過已存在發票）。
-- **查帳、改預算與刪帳**：`查一下這週餐飲花了多少`、`查一下預算`、`把餐飲預算改成 6000`、`把剛剛那筆刪掉`。
 
----
-
-## 實機截圖（可放 LINE 對話畫面，注意遮蔽個人發票與隱私資訊）
-
-[記帳與預算提醒](docs/demo-record.jpg)
-[載具發票同步與對獎](docs/demo-invoice.jpg)
+![記帳與預算提醒](docs/demo-record.jpg)
+![載具發票同步與對獎](docs/demo-invoice.jpg)
 
 ---
 
