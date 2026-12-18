@@ -79,9 +79,8 @@ flowchart TD
 
 ## 實機截圖（可放 LINE 對話畫面，注意遮蔽個人發票與隱私資訊）
 
-<!-- 將截圖放到 docs/ 資料夾後解除註解 -->
-<!-- ![記帳與預算提醒](docs/demo-record.png) -->
-<!-- ![載具發票同步與對獎](docs/demo-invoice.png) -->
+[記帳與預算提醒](docs/demo-record.jpg)
+[載具發票同步與對獎](docs/demo-invoice.jpg)
 
 ---
 
