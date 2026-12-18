@@ -21,16 +21,16 @@ flowchart TD
         Router -->|"query_or_manage<br/>查帳 / 預算 / 發票"| QueryAgent["查詢子圖 (query_app)<br/>query_agent_node (ReAct)<br/>• 近 12 則滑動視窗<br/>• 保留完整 tool_calls 配對"]
 
         RecordNode -->|"品項或金額缺漏"| MissingEnd(["提示重新輸入完整資訊"])
-        RecordNode -->|"資訊齊全：直接寫入<br/>附預算與超支 / 大額提醒"| InsertDB["insert_expense<br/>寫入 SQLite"]
+        RecordNode -->|"資訊齊全：直接寫入<br/>"| InsertDB["insert_expense<br/>寫入 SQLite"]
 
-        QueryAgent <-->|"Tool Calling<br/>(ToolNode 非同步執行)"| Tools["本地 @tool + 遠端 MCP<br/>• query_spending (區間查帳)<br/>• check_budget (精簡預算查詢)<br/>• update_budget (調整預算)<br/>• delete_expense (刪除帳目)<br/>• batch_record_invoices (批次防重複)<br/>• 發票存摺遠端 MCP (對獎 / 抓明細)"]
+        QueryAgent <-->|"Tool Calling<br/>(ToolNode 非同步執行)"| Tools["本地 @tool + 遠端 MCP<br/>• query_spending (區間查帳)<br/>• check_budget (月份預算查詢)<br/>• update_budget (調整預算)<br/>• delete_expense (刪除帳目)<br/>• batch_record_invoices (發票同步記帳)<br/>• 發票存摺遠端 MCP (對獎 / 抓明細)"]
     end
 
     InsertDB <--> FinanceDB[("SQLite 帳務資料庫 (finance.db)<br/>• expenses (含 invoice_no 部分唯一索引)<br/>• budgets (user_id 分類月預算)")]
     Tools <--> FinanceDB
     Tools <-->|"Streamable HTTP<br/>(Bearer INVOS_API_KEY)"| InvosMCP(["發票存摺雲端 MCP Server"])
 
-    InsertDB --> Reply(["純文字回覆 (濾除 **)"])
+    InsertDB --> Reply(["純文字回覆"])
     QueryAgent --> Reply
     MissingEnd --> Reply
     Reply --> Webhook
