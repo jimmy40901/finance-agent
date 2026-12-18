@@ -39,9 +39,8 @@ def _get_user_id(config: RunnableConfig | None) -> str:
         return str(config.get("configurable", {}).get("thread_id") or "default_user")
     return "default_user"
 
-
+#列出今天，過去14天的日期、星期以及本月和上月的時間範圍
 def build_calendar_hint(past_days: int = 14) -> str:
-    """專為記帳設計的回溯日曆錨點：提供今天、過去兩週與本月/上月邊界"""
     today = datetime.now(TAIPEI).date()
     first_of_this_month = today.replace(day=1)
     last_of_prev_month = first_of_this_month - timedelta(days=1)
@@ -59,7 +58,8 @@ def build_calendar_hint(past_days: int = 14) -> str:
         f"換算規則：記帳與查帳一律「往過去推算」，若只說星期幾或幾號，請對應今天或最近一個已過去的日期，嚴禁輸出未來日期。"
     )
 
-
+#檢查並統一修正LLM漏掉的日期格式，或使用者輸入錯誤的日期格式)
+#應用在提取發票日期以及記帳日期(沒補0，2026-1-1會被放在2026-01-31後面)
 def normalize_iso_date(date_str: str) -> str:
     raw = (date_str or "").strip()
     if not raw:
@@ -67,6 +67,7 @@ def normalize_iso_date(date_str: str) -> str:
     try:
         today = datetime.now(TAIPEI).date()
         target = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+        #補0
         return target.isoformat() if target <= today else ""
     except ValueError:
         return ""
@@ -113,7 +114,7 @@ def insert_expense(
 
 
 # ====================================================
-# 區塊 2：原生 @tool + 遠端發票 MCP 混合 ReAct 子圖
+# 區塊 2：工具函式 Query Tools
 # ====================================================
 
 @tool
@@ -313,8 +314,7 @@ class InvoiceRecordItem(BaseModel):
 
 @tool
 def batch_record_invoices(
-    invoices: list[InvoiceRecordItem], config: RunnableConfig = None
-) -> str:
+    invoices: list[InvoiceRecordItem], config: RunnableConfig = None) -> str:
     """將從發票存摺 MCP 查詢到的電子發票批次匯入記帳資料庫（會自動依發票號碼排除已匯入過的重複發票）。
     參數 invoices：發票清單，每筆必須包含 invoice_no、item、amount、category、spend_date。
     """
@@ -394,12 +394,16 @@ async def _load_invos_mcp_tools() -> list:
             }
         )
         tools = await client.get_tools()
-        print(f"已載入發票存摺 MCP 工具（{len(tools)} 個）：{[t.name for t in tools]}")
+        print(f"已載入發票存摺MCP工具（{len(tools)} 個）：{[t.name for t in tools]}")
         return tools
     except Exception as e:
-        print("發票存摺 MCP 連線失敗（僅使用本地帳務工具）：", type(e).__name__, e)
+        print("發票存摺MCP連線失敗：", type(e).__name__, e)
         return []
 
+
+# ====================================================
+# 區塊 3：查詢子圖 Query Agent
+# ====================================================
 
 class QueryState(MessagesState):
     user_id: str
@@ -422,9 +426,11 @@ def _build_query_app(extra_mcp_tools: list):
         )
         sys_msg = SystemMessage(content=sys_prompt)
 
+        #初始先預設抓12則，一直往後砍直到第一則是HumanMessage為止。若都沒有HumanMessage則抓最後一則HumanMessage
         recent_messages = state["messages"][-12:]
         while recent_messages and not isinstance(recent_messages[0], HumanMessage):
             recent_messages = recent_messages[1:]
+        #避免使用發票mcp工具一直循環超過12則訊息，若都沒有HumanMessage則抓最後一則HumanMessage
         if not recent_messages:
             for i in range(len(state["messages"]) - 1, -1, -1):
                 if isinstance(state["messages"][i], HumanMessage):
@@ -444,7 +450,7 @@ def _build_query_app(extra_mcp_tools: list):
 
 
 # ====================================================
-# 區塊 3：隨手記帳子圖（單節點結構化提取 ＋ 直接寫入）
+# 區塊 4：記帳子圖 Expense Agent
 # ====================================================
 
 class ExpenseState(MessagesState):
@@ -474,7 +480,7 @@ structured_expense_llm = llm.with_structured_output(ExpenseExtraction)
 
 
 def record_expense_node(state: ExpenseState, config: RunnableConfig = None) -> dict:
-    """提取消費資訊後直接寫入資料庫，並附上預算餘額與大額/超支提醒"""
+    #提取消費資訊後直接寫入資料庫
     user_id = state.get("user_id") or _get_user_id(config)
     user_text = state["messages"][-1].content
 
@@ -505,7 +511,7 @@ def record_expense_node(state: ExpenseState, config: RunnableConfig = None) -> d
         else:
             lines.append(f"提醒：本月「{category}」已超支 {abs(remain)} 元")
     if amount >= HIGH_SPEND_THRESHOLD:
-        lines.append(f"提醒：單筆金額達 {amount} 元（超過 {HIGH_SPEND_THRESHOLD} 元警戒線）")
+        lines.append(f"提醒：單筆金額達 {amount} 元（超過單筆額度 {HIGH_SPEND_THRESHOLD} 元）")
 
     return {"messages": [AIMessage(content="\n".join(lines))]}
 
@@ -518,7 +524,7 @@ expense_app = expense_builder.compile()
 
 
 # ====================================================
-# 區塊 4：最外層 Hive 主圖工廠
+# 區塊 5： Hive主圖 (Router + Expense Agent + Query Agent)
 # ====================================================
 
 class HiveState(MessagesState):
